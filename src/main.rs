@@ -30,7 +30,13 @@ async fn main() -> anyhow::Result<()> {
 
     // 写者任务（独占 StoreSet，按 scoop 独立发布快照）
     let writer = Arc::new(Writer::start(stores, embedder.clone(), config.clone()));
-    let state = Arc::new(AppState::new(writer, embedder, config.lru_capacity));
+    let cache_version = format!("{}:{}:{}", config.model_path, config.dim, config.n_ctx);
+    let state = Arc::new(AppState::new(
+        writer,
+        embedder,
+        config.lru_capacity,
+        cache_version,
+    ));
 
     let app = router(state);
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;

@@ -13,10 +13,10 @@ use crate::chunker::{ChunkConfig, split};
 use crate::config::Config;
 use crate::embedding::Embedder;
 use crate::error::ServiceError;
-use crate::store::{IndexSnapshot, Scoop, StoreSet};
-use std::collections::HashMap;
+use crate::store::{DEFAULT_NAMESPACE, IndexSnapshot, Scoop, StoreSet, normalize_namespace};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info};
@@ -26,6 +26,51 @@ use uuid::Uuid;
 pub enum WriterError {
     #[error("写者线程未响应（可能已退出）")]
     Closed,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vector_index::VectorIndex;
+
+    fn snapshot() -> Arc<IndexSnapshot> {
+        Arc::new(IndexSnapshot {
+            index: VectorIndex::new(8, 4).expect("test index"),
+            tag_to_ids: HashMap::new(),
+            chunk_owner: HashMap::new(),
+            next_id: 0,
+        })
+    }
+
+    fn key(name: &str) -> (Scoop, String) {
+        (Scoop::Memory, name.to_string())
+    }
+
+    #[test]
+    fn namespace_snapshot_cache_evicts_least_recently_used() {
+        let mut cache = NamespaceSnapshotCache::new(2);
+        cache.publish(key("a"), snapshot());
+        cache.publish(key("b"), snapshot());
+
+        assert!(cache.get(&key("a")).is_some());
+        cache.publish(key("c"), snapshot());
+
+        assert!(cache.get(&key("a")).is_some());
+        assert!(cache.get(&key("b")).is_none());
+        assert!(cache.get(&key("c")).is_some());
+        assert_eq!(cache.entries.len(), 2);
+    }
+
+    #[test]
+    fn namespace_snapshot_cache_refreshes_existing_entry_without_growing() {
+        let mut cache = NamespaceSnapshotCache::new(2);
+        cache.publish(key("a"), snapshot());
+        cache.publish(key("b"), snapshot());
+        cache.publish(key("a"), snapshot());
+
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.lru, VecDeque::from([key("b"), key("a")]));
+    }
 }
 
 /// 单次写入的统计
@@ -39,25 +84,77 @@ pub struct WriteStats {
 enum WriteCmd {
     Upsert {
         scoop: Scoop,
+        namespace: String,
         tag: Uuid,
         text: String,
         reply: oneshot::Sender<Result<WriteStats, ServiceError>>,
     },
     BatchUpsert {
         scoop: Scoop,
+        namespace: String,
         items: Vec<(Uuid, String)>,
         reply: oneshot::Sender<Vec<Result<WriteStats, ServiceError>>>,
     },
     Delete {
         scoop: Scoop,
+        namespace: String,
         tag: Uuid,
         reply: oneshot::Sender<Result<(), ServiceError>>,
     },
     BatchDelete {
         scoop: Scoop,
+        namespace: String,
         tags: Vec<Uuid>,
         reply: oneshot::Sender<Vec<Result<(), ServiceError>>>,
     },
+    Snapshot {
+        scoop: Scoop,
+        namespace: String,
+        reply: oneshot::Sender<Result<Option<Arc<IndexSnapshot>>, ServiceError>>,
+    },
+}
+
+const NAMESPACE_SNAPSHOT_CAPACITY: usize = 128;
+
+/// 非默认 namespace 的惰性快照缓存。StoreSet 仍由写者独占，首次读取通过
+/// 写者命令生成一致快照；之后读路径只短暂持锁取得 Arc。
+struct NamespaceSnapshotCache {
+    entries: HashMap<(Scoop, String), Arc<IndexSnapshot>>,
+    lru: VecDeque<(Scoop, String)>,
+    capacity: usize,
+}
+
+impl NamespaceSnapshotCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            lru: VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn get(&mut self, key: &(Scoop, String)) -> Option<Arc<IndexSnapshot>> {
+        let snapshot = self.entries.get(key).cloned()?;
+        self.touch(key);
+        Some(snapshot)
+    }
+
+    fn publish(&mut self, key: (Scoop, String), snapshot: Arc<IndexSnapshot>) {
+        self.entries.insert(key.clone(), snapshot);
+        self.touch(&key);
+        while self.entries.len() > self.capacity {
+            if let Some(oldest) = self.lru.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+    }
+
+    fn touch(&mut self, key: &(Scoop, String)) {
+        if let Some(pos) = self.lru.iter().position(|item| item == key) {
+            self.lru.remove(pos);
+        }
+        self.lru.push_back(key.clone());
+    }
 }
 
 /// 写者句柄：Clone 可分享，内部是 `Sender<WriteCmd>` + 各 scoop 最新快照
@@ -65,6 +162,7 @@ enum WriteCmd {
 pub struct Writer {
     tx: mpsc::Sender<WriteCmd>,
     snapshots: HashMap<Scoop, Arc<RwLock<Arc<IndexSnapshot>>>>,
+    namespace_snapshots: Arc<Mutex<NamespaceSnapshotCache>>,
 }
 
 impl Writer {
@@ -75,6 +173,11 @@ impl Writer {
             let initial = stores.snapshot(scoop).expect("初始快照失败");
             snapshots.insert(scoop, Arc::new(RwLock::new(Arc::new(initial))));
         }
+        // 非默认 namespace 不在启动时全量生成 COW 快照；首次查询时由写者
+        // 串行生成，并仅保留最近使用的 128 个。
+        let namespace_snapshots = Arc::new(Mutex::new(NamespaceSnapshotCache::new(
+            NAMESPACE_SNAPSHOT_CAPACITY,
+        )));
         let (tx, rx) = mpsc::channel(256);
 
         let task = WriterTask {
@@ -83,15 +186,53 @@ impl Writer {
             config,
             rx,
             snapshots: snapshots.clone(),
+            namespace_snapshots: namespace_snapshots.clone(),
         };
         tokio::spawn(async move { task.run().await });
 
-        Self { tx, snapshots }
+        Self {
+            tx,
+            snapshots,
+            namespace_snapshots,
+        }
     }
 
     /// 读者取指定 scoop 的最新快照：瞬时读锁拿 Arc，之后检索无锁
     pub fn snapshot(&self, scoop: Scoop) -> Arc<IndexSnapshot> {
         self.snapshots[&scoop].read().expect("快照锁中毒").clone()
+    }
+
+    /// 非默认 namespace 快照。尚未写入的 namespace 返回 None（等价空结果）。
+    pub async fn snapshot_namespace(
+        &self,
+        scoop: Scoop,
+        namespace: &str,
+    ) -> Result<Option<Arc<IndexSnapshot>>, ServiceError> {
+        let namespace = normalize_namespace(namespace)?;
+        if namespace == DEFAULT_NAMESPACE {
+            return Ok(Some(self.snapshot(scoop)));
+        }
+        let key = (scoop, namespace.clone());
+        if let Some(snapshot) = self
+            .namespace_snapshots
+            .lock()
+            .expect("快照锁中毒")
+            .get(&key)
+        {
+            return Ok(Some(snapshot));
+        }
+
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(WriteCmd::Snapshot {
+                scoop,
+                namespace,
+                reply,
+            })
+            .await
+            .map_err(|_| ServiceError::Writer(WriterError::Closed))?;
+        rx.await
+            .map_err(|_| ServiceError::Writer(WriterError::Closed))?
     }
 
     /// 单条 upsert（读己之写：应答时数据已发布并落盘）
@@ -101,10 +242,23 @@ impl Writer {
         tag: Uuid,
         text: String,
     ) -> Result<WriteStats, ServiceError> {
+        self.upsert_namespace(scoop, DEFAULT_NAMESPACE, tag, text)
+            .await
+    }
+
+    pub async fn upsert_namespace(
+        &self,
+        scoop: Scoop,
+        namespace: &str,
+        tag: Uuid,
+        text: String,
+    ) -> Result<WriteStats, ServiceError> {
+        let namespace = normalize_namespace(namespace)?;
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(WriteCmd::Upsert {
                 scoop,
+                namespace,
                 tag,
                 text,
                 reply,
@@ -121,10 +275,22 @@ impl Writer {
         scoop: Scoop,
         items: Vec<(Uuid, String)>,
     ) -> Result<Vec<Result<WriteStats, ServiceError>>, ServiceError> {
+        self.batch_upsert_namespace(scoop, DEFAULT_NAMESPACE, items)
+            .await
+    }
+
+    pub async fn batch_upsert_namespace(
+        &self,
+        scoop: Scoop,
+        namespace: &str,
+        items: Vec<(Uuid, String)>,
+    ) -> Result<Vec<Result<WriteStats, ServiceError>>, ServiceError> {
+        let namespace = normalize_namespace(namespace)?;
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(WriteCmd::BatchUpsert {
                 scoop,
+                namespace,
                 items,
                 reply,
             })
@@ -137,9 +303,24 @@ impl Writer {
     }
 
     pub async fn delete(&self, scoop: Scoop, tag: Uuid) -> Result<(), ServiceError> {
+        self.delete_namespace(scoop, DEFAULT_NAMESPACE, tag).await
+    }
+
+    pub async fn delete_namespace(
+        &self,
+        scoop: Scoop,
+        namespace: &str,
+        tag: Uuid,
+    ) -> Result<(), ServiceError> {
+        let namespace = normalize_namespace(namespace)?;
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(WriteCmd::Delete { scoop, tag, reply })
+            .send(WriteCmd::Delete {
+                scoop,
+                namespace,
+                tag,
+                reply,
+            })
             .await
             .map_err(|_| ServiceError::Writer(WriterError::Closed))?;
         rx.await
@@ -153,9 +334,25 @@ impl Writer {
         scoop: Scoop,
         tags: Vec<Uuid>,
     ) -> Result<Vec<Result<(), ServiceError>>, ServiceError> {
+        self.batch_delete_namespace(scoop, DEFAULT_NAMESPACE, tags)
+            .await
+    }
+
+    pub async fn batch_delete_namespace(
+        &self,
+        scoop: Scoop,
+        namespace: &str,
+        tags: Vec<Uuid>,
+    ) -> Result<Vec<Result<(), ServiceError>>, ServiceError> {
+        let namespace = normalize_namespace(namespace)?;
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(WriteCmd::BatchDelete { scoop, tags, reply })
+            .send(WriteCmd::BatchDelete {
+                scoop,
+                namespace,
+                tags,
+                reply,
+            })
             .await
             .map_err(|_| ServiceError::Writer(WriterError::Closed))?;
         // rx 内容本身即 Result<Vec<...>, ServiceError>，RecvError 需转换
@@ -182,6 +379,7 @@ struct WriterTask {
     config: Config,
     rx: mpsc::Receiver<WriteCmd>,
     snapshots: HashMap<Scoop, Arc<RwLock<Arc<IndexSnapshot>>>>,
+    namespace_snapshots: Arc<Mutex<NamespaceSnapshotCache>>,
 }
 
 impl WriterTask {
@@ -203,37 +401,75 @@ impl WriterTask {
         match cmd {
             WriteCmd::Upsert {
                 scoop,
+                namespace,
                 tag,
                 text,
                 reply,
             } => {
-                let result = self.apply_upsert(scoop, tag, text).await;
+                let result = self.apply_upsert(scoop, &namespace, tag, text).await;
                 let _ = reply.send(result);
             }
             WriteCmd::BatchUpsert {
                 scoop,
+                namespace,
                 items,
                 reply,
             } => {
                 // 整批只发布/持久化一次
-                let results = self.apply_batch_upsert(scoop, items).await;
+                let results = self.apply_batch_upsert(scoop, &namespace, items).await;
                 let _ = reply.send(results);
             }
-            WriteCmd::Delete { scoop, tag, reply } => {
-                let result = self.apply_delete(scoop, tag);
+            WriteCmd::Delete {
+                scoop,
+                namespace,
+                tag,
+                reply,
+            } => {
+                let result = self.apply_delete(scoop, &namespace, tag);
                 let _ = reply.send(result);
             }
-            WriteCmd::BatchDelete { scoop, tags, reply } => {
-                let results = self.apply_batch_delete(scoop, tags);
+            WriteCmd::BatchDelete {
+                scoop,
+                namespace,
+                tags,
+                reply,
+            } => {
+                let results = self.apply_batch_delete(scoop, &namespace, tags);
                 let _ = reply.send(results);
             }
+            WriteCmd::Snapshot {
+                scoop,
+                namespace,
+                reply,
+            } => {
+                let result = self.create_namespace_snapshot(scoop, &namespace);
+                let _ = reply.send(result);
+            }
         }
+    }
+
+    fn create_namespace_snapshot(
+        &mut self,
+        scoop: Scoop,
+        namespace: &str,
+    ) -> Result<Option<Arc<IndexSnapshot>>, ServiceError> {
+        let Some(snapshot) = self.stores.snapshot_namespace(scoop, namespace)? else {
+            return Ok(None);
+        };
+        snapshot.index.prepare();
+        let snapshot = Arc::new(snapshot);
+        self.namespace_snapshots
+            .lock()
+            .expect("快照锁中毒")
+            .publish((scoop, namespace.to_string()), snapshot.clone());
+        Ok(Some(snapshot))
     }
 
     /// 单条 upsert：应用 → 本 scoop 持久化 → 本 scoop 发布
     async fn apply_upsert(
         &mut self,
         scoop: Scoop,
+        namespace: &str,
         tag: Uuid,
         text: String,
     ) -> Result<WriteStats, ServiceError> {
@@ -247,9 +483,11 @@ impl WriterTask {
             if vectors.is_empty() {
                 return Err(ServiceError::BadRequest("文本为空或分块后无内容".into()));
             }
-            let n = self.stores.upsert(scoop, tag, &chunks, &vectors)?;
-            self.commit(scoop)?;
-            debug!(scoop = %scoop, tag = %tag, chunks = n, "upsert 完成");
+            let n = self
+                .stores
+                .upsert_namespace(scoop, namespace, tag, &chunks, &vectors)?;
+            self.commit(scoop, namespace)?;
+            debug!(scoop = %scoop, namespace, tag = %tag, chunks = n, "upsert 完成");
             Ok(WriteStats {
                 chunk_count: n,
                 truncated,
@@ -282,6 +520,7 @@ impl WriterTask {
     async fn apply_batch_upsert(
         &mut self,
         scoop: Scoop,
+        namespace: &str,
         items: Vec<(Uuid, String)>,
     ) -> Vec<Result<WriteStats, ServiceError>> {
         let start = std::time::Instant::now();
@@ -309,7 +548,10 @@ impl WriterTask {
                         any_error = true;
                         continue;
                     }
-                    match self.stores.upsert(scoop, *tag, &chunks, &vectors) {
+                    match self
+                        .stores
+                        .upsert_namespace(scoop, namespace, *tag, &chunks, &vectors)
+                    {
                         Ok(n) => results.push(Ok(WriteStats {
                             chunk_count: n,
                             truncated,
@@ -332,7 +574,7 @@ impl WriterTask {
         // 3. 即使有条目失败，已成功的部分也要持久化+发布；
         //    持久化/发布失败必须让调用方感知：成功条目标记为失败（未落盘）
         if (!any_error || results.iter().any(|r| r.is_ok()))
-            && let Err(e) = self.commit(scoop)
+            && let Err(e) = self.commit(scoop, namespace)
         {
             let msg = format!("批量写入持久化失败: {e}");
             for r in results.iter_mut() {
@@ -341,7 +583,7 @@ impl WriterTask {
                 }
             }
         }
-        info!(scoop = %scoop, n = items.len(), "批量 upsert 完成");
+        info!(scoop = %scoop, namespace, n = items.len(), "批量 upsert 完成");
         // 指标（op=batch：一次批量 = 一次写操作，逐条结果计入块数/错误）
         crate::metrics::write_total()
             .with_label_values(&["batch", scoop.as_str()])
@@ -366,12 +608,17 @@ impl WriterTask {
         results
     }
 
-    fn apply_delete(&mut self, scoop: Scoop, tag: Uuid) -> Result<(), ServiceError> {
+    fn apply_delete(
+        &mut self,
+        scoop: Scoop,
+        namespace: &str,
+        tag: Uuid,
+    ) -> Result<(), ServiceError> {
         let start = std::time::Instant::now();
         let result = (|| -> Result<(), ServiceError> {
-            self.stores.delete(scoop, tag)?;
-            self.commit(scoop)?;
-            info!(scoop = %scoop, tag = %tag, "删除完成");
+            self.stores.delete_namespace(scoop, namespace, tag)?;
+            self.commit(scoop, namespace)?;
+            info!(scoop = %scoop, namespace, tag = %tag, "删除完成");
             Ok(())
         })();
         // 指标
@@ -393,13 +640,14 @@ impl WriterTask {
     fn apply_batch_delete(
         &mut self,
         scoop: Scoop,
+        namespace: &str,
         tags: Vec<Uuid>,
     ) -> Vec<Result<(), ServiceError>> {
         let start = std::time::Instant::now();
         let mut results = Vec::with_capacity(tags.len());
         let mut any_ok = false;
         for tag in tags {
-            match self.stores.delete(scoop, tag) {
+            match self.stores.delete_namespace(scoop, namespace, tag) {
                 Ok(()) => {
                     any_ok = true;
                     results.push(Ok(()));
@@ -409,7 +657,7 @@ impl WriterTask {
         }
         // 有成功条目才持久化+发布（全失败时无变更，跳过 commit）；
         // 持久化失败时把成功条目标记为失败，避免调用方误以为已落盘
-        if any_ok && let Err(e) = self.commit(scoop) {
+        if any_ok && let Err(e) = self.commit(scoop, namespace) {
             let msg = format!("批量删除持久化失败: {e}");
             for r in results.iter_mut() {
                 if r.is_ok() {
@@ -417,7 +665,7 @@ impl WriterTask {
                 }
             }
         }
-        info!(scoop = %scoop, n = results.len(), "批量删除完成");
+        info!(scoop = %scoop, namespace, n = results.len(), "批量删除完成");
         // 指标：逐条按 op=delete 计数（面板维度不变），耗时记整批一次
         crate::metrics::write_duration()
             .with_label_values(&["delete", scoop.as_str()])
@@ -464,11 +712,21 @@ impl WriterTask {
     }
 
     /// 本 scoop 持久化 → COW 发布 → 替换对应读者快照
-    fn commit(&mut self, scoop: Scoop) -> Result<(), ServiceError> {
-        self.stores.persist(scoop)?;
-        let snap = self.stores.snapshot(scoop)?;
+    fn commit(&mut self, scoop: Scoop, namespace: &str) -> Result<(), ServiceError> {
+        self.stores.persist_namespace(scoop, namespace)?;
+        let snap = self
+            .stores
+            .snapshot_namespace(scoop, namespace)?
+            .ok_or_else(|| ServiceError::Internal("namespace 快照不存在".into()))?;
         snap.index.prepare();
-        *self.snapshots[&scoop].write().expect("快照锁中毒") = Arc::new(snap);
+        if namespace == DEFAULT_NAMESPACE {
+            *self.snapshots[&scoop].write().expect("快照锁中毒") = Arc::new(snap);
+        } else {
+            self.namespace_snapshots
+                .lock()
+                .expect("快照锁中毒")
+                .publish((scoop, namespace.to_string()), Arc::new(snap));
+        }
         Ok(())
     }
 }
