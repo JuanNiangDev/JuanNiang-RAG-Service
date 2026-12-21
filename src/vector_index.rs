@@ -1,7 +1,7 @@
 //! 向量索引封装（阶段 3）：对 turbovec `IdMapIndex` 的薄封装。
 //!
 //! - 外部 id 是 u64（与 tag 的 uuid 映射由 store 层维护）
-//! - `search` 返回 `(id, distance)`，distance 越小越相似
+//! - `search` 返回 `(id, similarity)`，与精确余弦一致：越大越相似
 //! - COW 拷贝：`IdMapIndex` 无 `Clone`，用 `write → load` 序列化往返实现
 
 use std::path::Path;
@@ -152,6 +152,26 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].0, 0, "应该先命中 id 0");
         assert_eq!(hits[1].0, 1);
+    }
+
+    #[test]
+    fn turbovec_score_direction_matches_exact_cosine() {
+        let mut idx = VectorIndex::new(DIM, BIT_WIDTH).unwrap();
+        let mut exact = Vec::new();
+        for x in [1.0f32, 0.5, -1.0] {
+            let mut v = vec![0.0; DIM];
+            v[0] = x;
+            v[1] = (1.0 - x * x).max(0.0).sqrt();
+            exact.extend_from_slice(&v);
+        }
+        idx.add_with_ids(&exact, &[10, 20, 30]).unwrap();
+        idx.prepare();
+        let mut query = vec![0.0; DIM];
+        query[0] = 1.0;
+        let hits = idx.search(&query, 3);
+        let ids: Vec<u64> = hits.iter().map(|h| h.0).collect();
+        assert_eq!(ids, vec![10, 20, 30], "score 必须按精确余弦降序");
+        assert!(hits[0].1 > hits[1].1 && hits[1].1 > hits[2].1);
     }
 
     #[test]

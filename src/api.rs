@@ -11,7 +11,7 @@
 use crate::embedding::Embedder;
 use crate::error::ServiceError;
 use crate::search::{SearchHit, aggregate};
-use crate::store::{Scoop, StoreError};
+use crate::store::{DEFAULT_NAMESPACE, Scoop, StoreError, normalize_namespace};
 use crate::writer::Writer;
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
@@ -33,16 +33,23 @@ pub struct AppState {
     pub embedder: Embedder,
     /// 查询文本 → 归一化向量（命中免推理，§8.3）；scoop 无关（同文同向量）
     pub query_cache: Mutex<LruCache<String, Vec<f32>>>,
+    pub embedding_cache_version: String,
 }
 
 impl AppState {
-    pub fn new(writer: Arc<Writer>, embedder: Embedder, lru_capacity: usize) -> Self {
+    pub fn new(
+        writer: Arc<Writer>,
+        embedder: Embedder,
+        lru_capacity: usize,
+        embedding_cache_version: String,
+    ) -> Self {
         Self {
             writer,
             embedder,
             query_cache: Mutex::new(LruCache::new(
                 NonZeroUsize::new(lru_capacity).expect("LRU 容量必须 > 0"),
             )),
+            embedding_cache_version,
         }
     }
 }
@@ -109,6 +116,7 @@ pub struct UpsertRequest {
 #[derive(Serialize)]
 pub struct UpsertResponse {
     pub scoop: String,
+    pub namespace: String,
     pub tag: Uuid,
     pub chunk_count: usize,
     pub truncated: bool,
@@ -141,6 +149,8 @@ pub struct BatchResponse {
 #[derive(Deserialize)]
 pub struct SearchParams {
     pub q: String,
+    #[serde(default = "default_namespace")]
+    pub namespace: String,
     #[serde(default = "default_k")]
     pub k: usize,
     #[serde(default)]
@@ -149,6 +159,16 @@ pub struct SearchParams {
 
 fn default_k() -> usize {
     10
+}
+
+fn default_namespace() -> String {
+    DEFAULT_NAMESPACE.to_string()
+}
+
+#[derive(Deserialize)]
+struct NamespaceParams {
+    #[serde(default = "default_namespace")]
+    namespace: String,
 }
 
 #[derive(Serialize)]
@@ -250,14 +270,20 @@ fn parse_kb(s: &str) -> Option<u64> {
 async fn upsert(
     State(state): State<Arc<AppState>>,
     Path((scoop, tag)): Path<(Scoop, Uuid)>,
+    Query(params): Query<NamespaceParams>,
     Json(body): Json<UpsertRequest>,
 ) -> Result<Json<UpsertResponse>, AppError> {
     if body.text.trim().is_empty() {
         return Err(AppError::bad_request("text 不能为空"));
     }
-    let stats = state.writer.upsert(scoop, tag, body.text).await?;
+    let namespace = normalize_namespace(&params.namespace)?;
+    let stats = state
+        .writer
+        .upsert_namespace(scoop, &namespace, tag, body.text)
+        .await?;
     Ok(Json(UpsertResponse {
         scoop: scoop.as_str().to_string(),
+        namespace,
         tag,
         chunk_count: stats.chunk_count,
         truncated: stats.truncated,
@@ -267,6 +293,7 @@ async fn upsert(
 async fn batch_upsert(
     State(state): State<Arc<AppState>>,
     Path(scoop): Path<Scoop>,
+    Query(params): Query<NamespaceParams>,
     Json(body): Json<BatchUpsertRequest>,
 ) -> Result<Json<BatchResponse>, AppError> {
     if body.items.is_empty() {
@@ -274,7 +301,11 @@ async fn batch_upsert(
     }
     let tags: Vec<Uuid> = body.items.iter().map(|i| i.tag).collect();
     let items: Vec<(Uuid, String)> = body.items.into_iter().map(|i| (i.tag, i.text)).collect();
-    let results = state.writer.batch_upsert(scoop, items).await?;
+    let namespace = normalize_namespace(&params.namespace)?;
+    let results = state
+        .writer
+        .batch_upsert_namespace(scoop, &namespace, items)
+        .await?;
     let results = tags
         .into_iter()
         .zip(results)
@@ -306,6 +337,7 @@ async fn search(
         return Err(AppError::bad_request("q 不能为空"));
     }
     let k = params.k.clamp(1, 100);
+    let namespace = normalize_namespace(&params.namespace)?;
     // 检索指标（scoop 低基数标签）
     crate::metrics::search_total()
         .with_label_values(&[scoop.as_str()])
@@ -315,17 +347,27 @@ async fn search(
     // 1. 查询向量（LRU 缓存命中免推理）
     // 注意：MutexGuard 不能跨 await，命中分支的守卫随语句结束释放，
     //       未命中时先 await 嵌入、再重新加锁写入缓存。
+    let normalized_query = params.q.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cache_key = format!(
+        "{}\0{}",
+        state.embedding_cache_version,
+        normalized_query.to_lowercase()
+    );
     let query_vec = {
         let cached = state
             .query_cache
             .lock()
             .expect("缓存锁中毒")
-            .get(&params.q)
+            .get(&cache_key)
             .cloned();
         if let Some(v) = cached {
             v
         } else {
-            let vectors = match state.embedder.embed(vec![params.q.clone()], true).await {
+            let vectors = match state
+                .embedder
+                .embed(vec![normalized_query.clone()], true)
+                .await
+            {
                 Ok((v, _)) => v,
                 Err(e) => {
                     crate::metrics::search_errors()
@@ -342,13 +384,17 @@ async fn search(
                 .query_cache
                 .lock()
                 .expect("缓存锁中毒")
-                .put(params.q.clone(), v.clone());
+                .put(cache_key, v.clone());
             v
         }
     };
 
     // 2. scoop 内块级检索 → 按 tag 聚合
-    let snap = state.writer.snapshot(scoop);
+    let Some(snap) = state.writer.snapshot_namespace(scoop, &namespace).await? else {
+        return Ok(Json(SearchResponse {
+            results: Vec::new(),
+        }));
+    };
     let k_chunks = (k * 3).max(30); // 多召回一些块再聚合，避免同一 tag 霸榜
     let hits = snap.index.search(&query_vec, k_chunks);
     let results = aggregate(&hits, &snap.chunk_owner, k, params.min_score);
@@ -364,9 +410,16 @@ async fn search(
 async fn delete_tag(
     State(state): State<Arc<AppState>>,
     Path((scoop, tag)): Path<(Scoop, Uuid)>,
+    Query(params): Query<NamespaceParams>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    state.writer.delete(scoop, tag).await?;
-    Ok(Json(serde_json::json!({ "deleted": tag })))
+    let namespace = normalize_namespace(&params.namespace)?;
+    state
+        .writer
+        .delete_namespace(scoop, &namespace, tag)
+        .await?;
+    Ok(Json(
+        serde_json::json!({ "deleted": tag, "namespace": namespace }),
+    ))
 }
 
 /// GET /scoops/{scoop}/tags?page=&page_size=：分页列出该分库全部 tag（UUID 排序）。
@@ -377,6 +430,8 @@ struct ListParams {
     page: usize,
     #[serde(default = "default_page_size")]
     page_size: usize,
+    #[serde(default = "default_namespace")]
+    namespace: String,
 }
 
 fn default_page() -> usize {
@@ -395,7 +450,15 @@ async fn list_tags(
     let page = params.page.max(1);
     let page_size = params.page_size.clamp(1, 100);
 
-    let snap = state.writer.snapshot(scoop);
+    let namespace = normalize_namespace(&params.namespace)?;
+    let Some(snap) = state.writer.snapshot_namespace(scoop, &namespace).await? else {
+        return Ok(Json(TagListResponse {
+            total: 0,
+            page,
+            page_size,
+            items: Vec::new(),
+        }));
+    };
     let mut tags: Vec<TagListItem> = snap
         .tag_to_ids
         .iter()
@@ -426,6 +489,7 @@ async fn list_tags(
 async fn batch_delete(
     State(state): State<Arc<AppState>>,
     Path(scoop): Path<Scoop>,
+    Query(params): Query<NamespaceParams>,
     Json(body): Json<BatchDeleteRequest>,
 ) -> Result<Json<BatchDeleteResponse>, AppError> {
     if body.tags.is_empty() {
@@ -436,7 +500,11 @@ async fn batch_delete(
     }
     let tags = body.tags;
     // writer 返回顺序与请求一致
-    let results = state.writer.batch_delete(scoop, tags.clone()).await?;
+    let namespace = normalize_namespace(&params.namespace)?;
+    let results = state
+        .writer
+        .batch_delete_namespace(scoop, &namespace, tags.clone())
+        .await?;
     let mut resp = BatchDeleteResponse {
         results: Vec::with_capacity(results.len()),
     };
@@ -479,6 +547,12 @@ impl From<crate::embedding::EmbedError> for AppError {
     }
 }
 
+impl From<StoreError> for AppError {
+    fn from(e: StoreError) -> Self {
+        AppError(ServiceError::Store(e))
+    }
+}
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, message) = match &self.0 {
@@ -487,6 +561,9 @@ impl IntoResponse for AppError {
                 (StatusCode::NOT_FOUND, self.0.to_string())
             }
             ServiceError::Store(StoreError::UnknownScoop(..)) => {
+                (StatusCode::BAD_REQUEST, self.0.to_string())
+            }
+            ServiceError::Store(StoreError::InvalidNamespace(..)) => {
                 (StatusCode::BAD_REQUEST, self.0.to_string())
             }
             ServiceError::Store(StoreError::TagInOtherScoop(..)) => {

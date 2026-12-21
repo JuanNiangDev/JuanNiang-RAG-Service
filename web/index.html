@@ -306,6 +306,17 @@
     <button data-view="add" onclick="switchView('add')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 5v14M5 12h14"/></svg>添加向量</button>
   </nav>
 
+  <div class="panel" style="padding:12px 16px;margin-bottom:18px">
+    <div class="field-row">
+      <div class="field" style="margin-bottom:0">
+        <label>Namespace</label>
+        <input type="text" id="namespaceInput" value="default" placeholder="default / chat_area:&lt;uuid&gt; / agent:global">
+      </div>
+      <button class="btn" onclick="applyNamespace()">切换 namespace</button>
+    </div>
+    <div class="dim mono" id="namespaceHint">当前：default（兼容旧索引）</div>
+  </div>
+
   <!-- ═════ 状态 ═════ -->
   <section id="view-status" class="view active">
     <div class="hero-cards" id="heroCards"></div>
@@ -393,6 +404,7 @@
 <script>
 const SCOOPS = ['knowledge', 'memory', 'groupmgr', 'plugin'];
 let currentScoop = 'knowledge';
+let currentNamespace = 'default';
 let currentView = 'status';
 let currentPage = 1;
 const pageSize = 20;
@@ -413,6 +425,23 @@ const uuid = () => {
 };
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const fmtMem = (kb) => kb ? (kb / 1024).toFixed(0) + ' MB' : 'N/A';
+const NAMESPACE_RE = /^[A-Za-z0-9:_-]{1,200}$/;
+const withNamespace = (path) => `${path}${path.includes('?') ? '&' : '?'}namespace=${encodeURIComponent(currentNamespace)}`;
+
+function applyNamespace() {
+  const value = $('namespaceInput').value.trim() || 'default';
+  if (!NAMESPACE_RE.test(value)) {
+    toast('namespace 仅允许字母、数字、冒号、下划线和连字符', 'err');
+    return;
+  }
+  currentNamespace = value;
+  currentPage = 1;
+  selected.clear();
+  updateSelectUI();
+  $('namespaceHint').textContent = `当前：${value}${value === 'default' ? '（兼容旧索引）' : ''}`;
+  if (currentView === 'list') loadTags();
+  toast(`已切换到 ${value}`, 'ok');
+}
 
 // 内联图标
 const ICON = {
@@ -514,7 +543,7 @@ async function loadTags() {
   const body = $('tagBody');
   body.innerHTML = '<tr><td colspan="4" class="empty">加载中…</td></tr>';
   try {
-    const data = await api(`/scoops/${currentScoop}/tags?page=${currentPage}&page_size=${pageSize}`);
+    const data = await api(withNamespace(`/scoops/${currentScoop}/tags?page=${currentPage}&page_size=${pageSize}`));
     total = data.total;
     const pages = Math.max(1, Math.ceil(total / pageSize));
     // 删除后当前页可能越界（如第 3 页删剩 1 页）：回退到最后一页并重新加载，
@@ -574,7 +603,7 @@ async function addVector() {
   let tag = $('addTag').value.trim() || uuid();
   if (!UUID_RE.test(tag)) { showMsg($('addMsg'), 'Tag 必须是 UUID 格式', false); return; }
   try {
-    const r = await api(`/scoops/${currentScoop}/tags/${tag}`, { method: 'PUT', body: JSON.stringify({ text }) });
+    const r = await api(withNamespace(`/scoops/${currentScoop}/tags/${tag}`), { method: 'PUT', body: JSON.stringify({ text }) });
     showMsg($('addMsg'), `已写入 ${r.chunk_count} 块${r.truncated ? ' · 含截断' : ''}`, true);
     toast('写入成功', 'ok');
     $('addText').value = ''; $('addTag').value = '';
@@ -587,7 +616,7 @@ async function batchUpsert() {
   if (!lines.length) { showMsg($('batchMsg'), '请输入至少一行文本', false); return; }
   const items = lines.map(text => ({ tag: uuid(), text }));
   try {
-    const r = await api(`/scoops/${currentScoop}/tags/batch`, { method: 'POST', body: JSON.stringify({ items }) });
+    const r = await api(withNamespace(`/scoops/${currentScoop}/tags/batch`), { method: 'POST', body: JSON.stringify({ items }) });
     const ok = r.results.filter(x => !x.error).length, fail = r.results.length - ok;
     showMsg($('batchMsg'), `成功 ${ok} 条${fail ? ` · 失败 ${fail}` : ''}`, !fail);
     toast(`批量写入 ${ok}/${r.results.length}`, fail ? 'err' : 'ok');
@@ -598,7 +627,7 @@ async function batchUpsert() {
 async function deleteOne(tag) {
   if (!confirm(`确认删除 ${tag}？`)) return;
   try {
-    await api(`/scoops/${currentScoop}/tags/${tag}`, { method: 'DELETE' });
+    await api(withNamespace(`/scoops/${currentScoop}/tags/${tag}`), { method: 'DELETE' });
     selected.delete(tag); updateSelectUI();
     toast('已删除', 'ok'); loadInfo(); loadTags();
   } catch (e) { toast('删除失败: ' + e.message, 'err'); }
@@ -609,7 +638,7 @@ async function batchDelete() {
   if (!confirm(`确认批量删除 ${selected.size} 条向量？`)) return;
   const tags = [...selected];
   try {
-    const r = await api(`/scoops/${currentScoop}/tags/batch-delete`, { method: 'POST', body: JSON.stringify({ tags }) });
+    const r = await api(withNamespace(`/scoops/${currentScoop}/tags/batch-delete`), { method: 'POST', body: JSON.stringify({ tags }) });
     const failed = r.results.filter(x => !x.deleted), okN = tags.length - failed.length;
     toast(`删除 ${okN} 成功${failed.length ? ` · ${failed.length} 失败` : ''}`, failed.length ? 'err' : 'ok');
     selected.clear(); updateSelectUI(); loadInfo(); loadTags();
@@ -627,6 +656,7 @@ async function doSearch() {
   $('searchBtn').disabled = true;
   try {
     const params = new URLSearchParams({ q, k: String(k) });
+    params.set('namespace', currentNamespace);
     const t0 = performance.now();
     const r = await api(`/scoops/${currentScoop}/tags/search?${params}`);
     const dt = (performance.now() - t0).toFixed(0);

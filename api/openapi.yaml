@@ -7,7 +7,8 @@ info:
     - scoop 白名单：`knowledge` / `memory` / `groupmgr` / `plugin`；检索只在目标分库内进行
     - 原始文档与 uuid 由 Agent 保管，本服务只做向量化、检索与删除
     - 长文本服务端自动分块，Agent 契约始终为 tag ↔ 全文
-    - 同一 tag 全局唯一归属一个分库，跨分库写入/删除 → 409
+    - namespace 未传时为 `default`；Memory V2 使用 `chat_area:<uuid>` / `agent:global`
+    - 同一 tag 在同一 namespace 内唯一归属一个分库；不同 namespace 可复用 UUID
     - 查询与写入互不阻塞；写接口返回即持久化完成（读己之写）
     - 分数 `score` 为相似度（0~1），越高越相似
   version: 2.0.0
@@ -34,6 +35,7 @@ paths:
     parameters:
       - $ref: '#/components/parameters/ScoopPath'
       - $ref: '#/components/parameters/TagPath'
+      - $ref: '#/components/parameters/NamespaceQuery'
     put:
       tags: [scoops]
       summary: 更新（upsert）
@@ -99,6 +101,7 @@ paths:
   /scoops/{scoop}/tags:
     parameters:
       - $ref: '#/components/parameters/ScoopPath'
+      - $ref: '#/components/parameters/NamespaceQuery'
     get:
       tags: [scoops]
       summary: 列出分库内全部 tag
@@ -151,6 +154,7 @@ paths:
       operationId: batchDelete
       parameters:
         - $ref: '#/components/parameters/ScoopPath'
+        - $ref: '#/components/parameters/NamespaceQuery'
       requestBody:
         required: true
         content:
@@ -206,6 +210,7 @@ paths:
       operationId: batchUpsert
       parameters:
         - $ref: '#/components/parameters/ScoopPath'
+        - $ref: '#/components/parameters/NamespaceQuery'
       requestBody:
         required: true
         content:
@@ -242,6 +247,7 @@ paths:
       operationId: searchTags
       parameters:
         - $ref: '#/components/parameters/ScoopPath'
+        - $ref: '#/components/parameters/NamespaceQuery'
         - name: q
           in: query
           required: true
@@ -357,6 +363,17 @@ components:
       schema:
         type: string
         format: uuid
+    NamespaceQuery:
+      name: namespace
+      in: query
+      required: false
+      description: >-
+        逻辑命名空间。未传或空值使用 default（兼容旧索引）；Memory V2 使用
+        chat_area:<uuid> 或 agent:global。同一 UUID 可安全存在于不同 namespace。
+      schema:
+        type: string
+        default: default
+        pattern: '^[A-Za-z0-9:_-]{1,200}$'
 
   schemas:
     UpsertRequest:
