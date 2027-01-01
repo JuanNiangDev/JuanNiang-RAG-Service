@@ -17,7 +17,7 @@ use crate::config::Config;
 use crate::vector_index::VectorError;
 use crate::vector_index::VectorIndex;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use thiserror::Error;
@@ -42,6 +42,27 @@ pub enum StoreError {
     UnknownScoop(String, &'static str),
     #[error("tag {0} 已归属分库 {1}，跨分库重复写入被拒绝")]
     TagInOtherScoop(Uuid, Scoop),
+    #[error("非法 namespace: {0}（仅允许 1-200 位字母、数字、冒号、下划线和连字符）")]
+    InvalidNamespace(String),
+}
+
+pub const DEFAULT_NAMESPACE: &str = "default";
+
+/// 校验并规范化 namespace。空值与未传参数均兼容旧版 default。
+pub fn normalize_namespace(namespace: &str) -> Result<String, StoreError> {
+    let value = if namespace.trim().is_empty() {
+        DEFAULT_NAMESPACE
+    } else {
+        namespace.trim()
+    };
+    if value.len() > 200
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
+    {
+        return Err(StoreError::InvalidNamespace(value.to_string()));
+    }
+    Ok(value.to_string())
 }
 
 /// Scoop 分库白名单：业务语义强绑定（一个功能块一个库），硬编码枚举防止
@@ -137,9 +158,13 @@ struct TagsFile {
     raw_vectors: HashMap<u64, Vec<f32>>,
 }
 
-/// 单个 scoop 的存储目录：{data_dir}/scoops/{name}/
-fn scoop_dir(data_dir: &str, scoop: Scoop) -> PathBuf {
-    PathBuf::from(data_dir).join("scoops").join(scoop.as_str())
+fn namespace_dir(data_dir: &str, scoop: Scoop, namespace: &str) -> PathBuf {
+    let base = PathBuf::from(data_dir).join("scoops").join(scoop.as_str());
+    if namespace == DEFAULT_NAMESPACE {
+        base
+    } else {
+        base.join("namespaces").join(namespace)
+    }
 }
 
 /// 写者独占的可变状态（单个 scoop）
@@ -156,14 +181,23 @@ pub struct TagStore {
 impl TagStore {
     /// 从磁盘加载单个 scoop；无数据则返回空库
     pub fn load(config: &Config, scoop: Scoop) -> Result<Self, StoreError> {
-        let data_dir = scoop_dir(&config.data_dir, scoop);
+        Self::load_namespace(config, scoop, DEFAULT_NAMESPACE)
+    }
+
+    pub fn load_namespace(
+        config: &Config,
+        scoop: Scoop,
+        namespace: &str,
+    ) -> Result<Self, StoreError> {
+        let namespace = normalize_namespace(namespace)?;
+        let data_dir = namespace_dir(&config.data_dir, scoop, &namespace);
         let tags_path = data_dir.join("tags.bin");
         let index_path = data_dir.join("index.tvim");
 
         let mut store = if tags_path.exists() {
-            Self::load_tags(&tags_path, &index_path, config, scoop)?
+            Self::load_tags(&tags_path, &index_path, config, scoop, &namespace)?
         } else {
-            Self::empty(config, scoop)?
+            Self::empty_namespace(config, scoop, &namespace)?
         };
         // 自愈：块数不一致 → 从原始向量重建索引
         let expected: usize = store.tag_to_ids.values().map(|v| v.len()).sum();
@@ -184,6 +218,7 @@ impl TagStore {
         index_path: &Path,
         config: &Config,
         scoop: Scoop,
+        namespace: &str,
     ) -> Result<Self, StoreError> {
         let bytes = std::fs::read(tags_path).map_err(|e| StoreError::Io(e.to_string()))?;
         let f: TagsFile =
@@ -204,18 +239,22 @@ impl TagStore {
             next_id: f.next_id,
             raw_vectors: f.raw_vectors,
             keep_raw: config.store_raw_vectors,
-            data_dir: scoop_dir(&config.data_dir, scoop),
+            data_dir: namespace_dir(&config.data_dir, scoop, namespace),
         })
     }
 
     fn empty(config: &Config, scoop: Scoop) -> Result<Self, StoreError> {
+        Self::empty_namespace(config, scoop, DEFAULT_NAMESPACE)
+    }
+
+    fn empty_namespace(config: &Config, scoop: Scoop, namespace: &str) -> Result<Self, StoreError> {
         Ok(Self {
             index: VectorIndex::new(config.dim, config.bit_width).map_err(StoreError::Vector)?,
             tag_to_ids: HashMap::new(),
             next_id: 0,
             raw_vectors: HashMap::new(),
             keep_raw: config.store_raw_vectors,
-            data_dir: scoop_dir(&config.data_dir, scoop),
+            data_dir: namespace_dir(&config.data_dir, scoop, namespace),
         })
     }
 
@@ -361,8 +400,14 @@ impl TagStore {
 /// 一次写入只影响本 scoop（其余 scoop 的快照/磁盘文件不参与 COW 与写盘）。
 pub struct StoreSet {
     stores: HashMap<Scoop, TagStore>,
-    /// tag → scoop 归属注册表：防同一 tag 跨 scoop 重复写入（重启时从各库重建）
-    tag_owner: HashMap<Uuid, Scoop>,
+    /// 已实际载入内存的非默认 namespace。启动时不再全量读取向量文件。
+    namespaced: HashMap<(Scoop, String), TagStore>,
+    /// 磁盘上存在或本次运行已创建的 namespace 目录键。
+    known_namespaces: HashSet<(Scoop, String)>,
+    /// (namespace, tag) → scoop。相同 UUID 可存在于不同 namespace，不能跨
+    /// namespace 互相覆盖或阻止写入。
+    tag_owner: HashMap<(String, Uuid), Scoop>,
+    config: Config,
 }
 
 impl StoreSet {
@@ -401,9 +446,46 @@ impl StoreSet {
                 .or_insert_with(|| TagStore::empty(config, scoop).expect("构造空分库失败"));
         }
 
+        let namespaced = HashMap::new();
+        let mut known_namespaces = HashSet::new();
+        for scoop in Scoop::ALL {
+            let root = PathBuf::from(&config.data_dir)
+                .join("scoops")
+                .join(scoop.as_str())
+                .join("namespaces");
+            let entries = match std::fs::read_dir(&root) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(StoreError::Io(format!(
+                        "扫描 namespace 目录 {} 失败: {e}",
+                        root.display()
+                    )));
+                }
+            };
+            for entry in entries {
+                let entry = entry.map_err(|e| StoreError::Io(e.to_string()))?;
+                if !entry.path().is_dir() {
+                    continue;
+                }
+                let namespace = entry.file_name().to_string_lossy().into_owned();
+                match normalize_namespace(&namespace) {
+                    Ok(namespace) if namespace != DEFAULT_NAMESPACE => {
+                        // 仅登记目录。TagStore 与向量索引在第一次读写时加载，
+                        // 避免 namespace 数量增长后启动内存和延迟线性上升。
+                        known_namespaces.insert((scoop, namespace));
+                    }
+                    _ => warn!("忽略非法 namespace 目录 {}", entry.path().display()),
+                }
+            }
+        }
+
         let mut set = Self {
             stores,
+            namespaced,
+            known_namespaces,
             tag_owner: HashMap::new(),
+            config: config.clone(),
         };
         set.rebuild_tag_owner()?;
         Ok(set)
@@ -415,15 +497,20 @@ impl StoreSet {
     /// 且不依赖 HashMap 迭代顺序），需人工核查后处理两个分库的 tags.bin。
     fn rebuild_tag_owner(&mut self) -> Result<(), StoreError> {
         self.tag_owner.clear();
-        let mut pairs: Vec<(Scoop, Uuid)> = Vec::new();
+        let mut pairs: Vec<(String, Scoop, Uuid)> = Vec::new();
         for (&scoop, store) in &self.stores {
             for &tag in store.tag_to_ids.keys() {
-                pairs.push((scoop, tag));
+                pairs.push((DEFAULT_NAMESPACE.to_string(), scoop, tag));
+            }
+        }
+        for ((scoop, namespace), store) in &self.namespaced {
+            for &tag in store.tag_to_ids.keys() {
+                pairs.push((namespace.clone(), *scoop, tag));
             }
         }
         pairs.sort(); // 确定性顺序：与 HashMap 迭代无关
-        for (scoop, tag) in pairs {
-            if let Some(prev) = self.tag_owner.insert(tag, scoop)
+        for (namespace, scoop, tag) in pairs {
+            if let Some(prev) = self.tag_owner.insert((namespace, tag), scoop)
                 && prev != scoop
             {
                 return Err(StoreError::TagMultiScoop(tag, prev, scoop));
@@ -442,6 +529,77 @@ impl StoreSet {
         })
     }
 
+    fn ensure_namespace(
+        &mut self,
+        scoop: Scoop,
+        namespace: &str,
+    ) -> Result<&mut TagStore, StoreError> {
+        let namespace = normalize_namespace(namespace)?;
+        if namespace == DEFAULT_NAMESPACE {
+            return Ok(self.scoop_mut(scoop));
+        }
+        let key = (scoop, namespace.clone());
+        if !self.namespaced.contains_key(&key) {
+            let store = if self.known_namespaces.contains(&key) {
+                TagStore::load_namespace(&self.config, scoop, &namespace)?
+            } else {
+                TagStore::empty_namespace(&self.config, scoop, &namespace)?
+            };
+            self.register_namespace_owners(scoop, &namespace, &store)?;
+            self.known_namespaces.insert(key.clone());
+            self.namespaced.insert(key.clone(), store);
+        }
+        Ok(self.namespaced.get_mut(&key).expect("namespace 已初始化"))
+    }
+
+    fn load_namespace_if_known(
+        &mut self,
+        scoop: Scoop,
+        namespace: &str,
+    ) -> Result<bool, StoreError> {
+        if namespace == DEFAULT_NAMESPACE {
+            return Ok(true);
+        }
+        let key = (scoop, namespace.to_string());
+        if self.namespaced.contains_key(&key) {
+            return Ok(true);
+        }
+        if !self.known_namespaces.contains(&key) {
+            return Ok(false);
+        }
+        let store = TagStore::load_namespace(&self.config, scoop, namespace)?;
+        self.register_namespace_owners(scoop, namespace, &store)?;
+        self.namespaced.insert(key, store);
+        Ok(true)
+    }
+
+    fn register_namespace_owners(
+        &mut self,
+        scoop: Scoop,
+        namespace: &str,
+        store: &TagStore,
+    ) -> Result<(), StoreError> {
+        for &tag in store.tag_to_ids.keys() {
+            if let Some(&previous) = self.tag_owner.get(&(namespace.to_string(), tag))
+                && previous != scoop
+            {
+                return Err(StoreError::TagMultiScoop(tag, previous, scoop));
+            }
+        }
+        for &tag in store.tag_to_ids.keys() {
+            self.tag_owner.insert((namespace.to_string(), tag), scoop);
+        }
+        Ok(())
+    }
+
+    fn namespace_store(&self, scoop: Scoop, namespace: &str) -> Option<&TagStore> {
+        if namespace == DEFAULT_NAMESPACE {
+            Some(self.scoop(scoop))
+        } else {
+            self.namespaced.get(&(scoop, namespace.to_string()))
+        }
+    }
+
     /// upsert（带归属校验）：tag 已归属其他 scoop 时拒绝（409）。
     pub fn upsert(
         &mut self,
@@ -450,25 +608,58 @@ impl StoreSet {
         chunks: &[String],
         vectors: &[Vec<f32>],
     ) -> Result<usize, StoreError> {
-        if let Some(&owner) = self.tag_owner.get(&tag)
+        self.upsert_namespace(scoop, DEFAULT_NAMESPACE, tag, chunks, vectors)
+    }
+
+    pub fn upsert_namespace(
+        &mut self,
+        scoop: Scoop,
+        namespace: &str,
+        tag: Uuid,
+        chunks: &[String],
+        vectors: &[Vec<f32>],
+    ) -> Result<usize, StoreError> {
+        let namespace = normalize_namespace(namespace)?;
+        if let Some(&owner) = self.tag_owner.get(&(namespace.clone(), tag))
             && owner != scoop
         {
             return Err(StoreError::TagInOtherScoop(tag, owner));
         }
-        let n = self.scoop_mut(scoop).upsert(tag, chunks, vectors)?;
-        self.tag_owner.insert(tag, scoop);
+        let n = self
+            .ensure_namespace(scoop, &namespace)?
+            .upsert(tag, chunks, vectors)?;
+        self.tag_owner.insert((namespace, tag), scoop);
         Ok(n)
     }
 
     /// 删除（带归属校验）：只能删除属于本 scoop 的 tag。
     pub fn delete(&mut self, scoop: Scoop, tag: Uuid) -> Result<(), StoreError> {
-        if let Some(&owner) = self.tag_owner.get(&tag)
+        self.delete_namespace(scoop, DEFAULT_NAMESPACE, tag)
+    }
+
+    pub fn delete_namespace(
+        &mut self,
+        scoop: Scoop,
+        namespace: &str,
+        tag: Uuid,
+    ) -> Result<(), StoreError> {
+        let namespace = normalize_namespace(namespace)?;
+        if !self.load_namespace_if_known(scoop, &namespace)? {
+            return Err(StoreError::TagNotFound(tag));
+        }
+        if let Some(&owner) = self.tag_owner.get(&(namespace.clone(), tag))
             && owner != scoop
         {
             return Err(StoreError::TagInOtherScoop(tag, owner));
         }
-        self.scoop_mut(scoop).delete(tag)?;
-        self.tag_owner.remove(&tag);
+        let store = self
+            .namespace_store(scoop, &namespace)
+            .ok_or(StoreError::TagNotFound(tag))?;
+        if !store.tag_to_ids.contains_key(&tag) {
+            return Err(StoreError::TagNotFound(tag));
+        }
+        self.ensure_namespace(scoop, &namespace)?.delete(tag)?;
+        self.tag_owner.remove(&(namespace, tag));
         Ok(())
     }
 
@@ -476,8 +667,33 @@ impl StoreSet {
         self.scoop(scoop).snapshot()
     }
 
+    pub fn snapshot_namespace(
+        &mut self,
+        scoop: Scoop,
+        namespace: &str,
+    ) -> Result<Option<IndexSnapshot>, StoreError> {
+        let namespace = normalize_namespace(namespace)?;
+        if !self.load_namespace_if_known(scoop, &namespace)? {
+            return Ok(None);
+        }
+        self.namespace_store(scoop, &namespace)
+            .map(TagStore::snapshot)
+            .transpose()
+    }
+
     pub fn persist(&self, scoop: Scoop) -> Result<(), StoreError> {
         self.scoop(scoop).persist()
+    }
+
+    pub fn persist_namespace(&self, scoop: Scoop, namespace: &str) -> Result<(), StoreError> {
+        let namespace = normalize_namespace(namespace)?;
+        self.namespace_store(scoop, &namespace)
+            .ok_or_else(|| StoreError::Io(format!("namespace {namespace} 未初始化")))?
+            .persist()
+    }
+
+    pub fn namespace_keys(&self) -> Vec<(Scoop, String)> {
+        self.known_namespaces.iter().cloned().collect()
     }
 
     /// 各 scoop 规模：(scoop, tag 数, 块数)
@@ -717,5 +933,86 @@ mod tests {
         // 未知目录不加载、不报错；白名单全部分库就绪
         assert_eq!(set.scoop_stats().len(), Scoop::ALL.len());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn namespaces_are_isolated_and_persisted() {
+        let dir = std::env::temp_dir().join(format!("rag_namespace_{}", Uuid::new_v4()));
+        let cfg = test_config(&dir);
+        let mut set = StoreSet::load(&cfg).unwrap();
+        let tag = Uuid::new_v4();
+        let a = "chat_area:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let b = "chat_area:bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+
+        set.upsert_namespace(
+            Scoop::Memory,
+            a,
+            tag,
+            &["群 A".into()],
+            &[fake_vector(8, 0.3)],
+        )
+        .unwrap();
+        set.upsert_namespace(
+            Scoop::Memory,
+            b,
+            tag,
+            &["群 B".into()],
+            &[fake_vector(8, 0.7)],
+        )
+        .unwrap();
+        set.persist_namespace(Scoop::Memory, a).unwrap();
+        set.persist_namespace(Scoop::Memory, b).unwrap();
+
+        assert_eq!(
+            set.snapshot_namespace(Scoop::Memory, a)
+                .unwrap()
+                .unwrap()
+                .tag_count(),
+            1
+        );
+        assert_eq!(set.snapshot(Scoop::Memory).unwrap().tag_count(), 0);
+        set.delete_namespace(Scoop::Memory, a, tag).unwrap();
+        assert_eq!(
+            set.snapshot_namespace(Scoop::Memory, b)
+                .unwrap()
+                .unwrap()
+                .tag_count(),
+            1
+        );
+
+        drop(set);
+        let mut reloaded = StoreSet::load(&cfg).unwrap();
+        assert!(
+            reloaded.namespaced.is_empty(),
+            "启动时不应全量载入 namespace 向量库"
+        );
+        assert!(
+            reloaded
+                .known_namespaces
+                .contains(&(Scoop::Memory, b.to_string())),
+            "磁盘 namespace 应先登记为惰性目录"
+        );
+        assert_eq!(
+            reloaded
+                .snapshot_namespace(Scoop::Memory, b)
+                .unwrap()
+                .unwrap()
+                .tag_count(),
+            1
+        );
+        assert!(
+            reloaded
+                .namespaced
+                .contains_key(&(Scoop::Memory, b.to_string())),
+            "首次读取后应载入 namespace"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_unsafe_namespace() {
+        assert!(normalize_namespace("../other").is_err());
+        assert!(normalize_namespace("chat_area:ok-123").is_ok());
+        assert_eq!(normalize_namespace("").unwrap(), DEFAULT_NAMESPACE);
     }
 }

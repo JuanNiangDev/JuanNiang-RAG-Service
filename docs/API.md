@@ -47,9 +47,29 @@
 添加/删除/检索某个 scoop 内的数据，对**其他 scoop 零影响**（快照、磁盘、
 COW 拷贝均按 scoop 独立）。
 
+### Namespace
+
+所有 tag 写入、批量写入、列表、检索和删除接口都接受可选查询参数
+`namespace`。未传或传空值时使用 `default`，因此旧客户端与旧磁盘布局完全兼容。
+
+- Memory V2 的聊天记忆使用 `chat_area:<uuid>`；全局 Agent 人格使用 `agent:global`。
+- 同一 UUID 可以存在于不同 namespace；归属冲突只在同一 namespace 内判定。
+- 非默认 namespace 的文件位于
+  `data/scoops/{scoop}/namespaces/{namespace}/`。
+- 非默认 namespace 启动时只登记目录，TagStore/向量索引和快照均在首次访问时加载；
+  COW 快照只缓存最近使用的 128 个。
+- namespace 只允许 1–200 位字母、数字、冒号、下划线和连字符。
+
+示例：
+
+```sh
+curl 'localhost:3000/scoops/memory/tags/search?namespace=chat_area:550e8400-e29b-41d4-a716-446655440000&q=项目进度'
+```
+
 ### 分数语义
 
 - 检索返回的 `score` 是**相似度**，范围 **[0, 1]**，越高越相似
+- 长文本按 `0.7 × 最高块 + 0.3 × top-3 均值` 聚合，兼顾最相关片段与多片段一致性
 - 完全相同的文本 ≈ 0.99+；语义相关通常 0.6–0.95；无关通常 < 0.6
 - 由底层向量相似度映射而来（`(raw + 1) / 2`），阈值建议从 `0.5` 起步实测校准
 
@@ -77,6 +97,7 @@ COW 拷贝均按 scoop 独立）。
 - 基础信息：模型状态/内存/各分库规模（5s 自动刷新）
 - 分页查看各分库全部 tag（UUID + 块数，每页 20 条）
 - 添加/更新向量（留空 tag 自动生成 UUID）、单条删除、勾选批量删除
+- 可切换 `default`、`chat_area:<uuid>`、`agent:global` 等 namespace
 
 ```sh
 # 浏览器打开
@@ -90,7 +111,7 @@ http://localhost:3000/
 `tag` 已存在 → **覆写**其全部向量；不存在 → 新建。
 
 ```
-PUT /scoops/{scoop}/tags/{tag}
+PUT /scoops/{scoop}/tags/{tag}?namespace=<namespace>
 ```
 
 | 位置 | 参数 | 说明 |
@@ -148,7 +169,7 @@ curl -X PUT localhost:3000/scoops/memory/tags/3af2b489-... \
 全部条目必须隶属**同一个** scoop。
 
 ```
-POST /scoops/{scoop}/tags/batch
+POST /scoops/{scoop}/tags/batch?namespace=<namespace>
 ```
 
 **请求体**：
@@ -205,7 +226,7 @@ curl -X POST localhost:3000/scoops/memory/tags/batch \
 分页列出该分库全部 tag（UUID 字典序，稳定可复现）。
 
 ```
-GET /scoops/{scoop}/tags?page=<页码>&page_size=<每页条数>
+GET /scoops/{scoop}/tags?namespace=<namespace>&page=<页码>&page_size=<每页条数>
 ```
 
 | 参数 | 默认 | 说明 |
@@ -236,7 +257,7 @@ GET /scoops/{scoop}/tags?page=<页码>&page_size=<每页条数>
 逐条尝试删除（不属于本 scoop 的 tag 单条失败，不影响其他）；有成功条目时一次持久化+发布。
 
 ```
-POST /scoops/{scoop}/tags/batch-delete
+POST /scoops/{scoop}/tags/batch-delete?namespace=<namespace>
 ```
 
 **请求体**：
@@ -271,7 +292,7 @@ POST /scoops/{scoop}/tags/batch-delete
 **只在指定 scoop 内检索**，其他分库的向量不参与。
 
 ```
-GET /scoops/{scoop}/tags/search?q=<文本>&k=<条数>&min_score=<阈值>
+GET /scoops/{scoop}/tags/search?namespace=<namespace>&q=<文本>&k=<条数>&min_score=<阈值>
 ```
 
 | 参数 | 必填 | 默认 | 说明 |
@@ -311,7 +332,7 @@ curl 'localhost:3000/scoops/knowledge/tags/search?q=服务端透明分块与相�
 删除 tag 及其**全部**块向量（只能删除属于该 scoop 的 tag）。
 
 ```
-DELETE /scoops/{scoop}/tags/{tag}
+DELETE /scoops/{scoop}/tags/{tag}?namespace=<namespace>
 ```
 
 **响应 200**：
